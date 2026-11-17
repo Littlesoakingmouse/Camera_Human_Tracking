@@ -18,3 +18,4 @@ outputs_*/
 benchmarks/runs/
 data/benchmark/
 .versions/
+data/maps/

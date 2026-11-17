@@ -20,7 +20,8 @@ Mục tiêu chính không phải là huấn luyện model hay realtime streaming
 10. [Output và cách kiểm tra](#output-và-cách-kiểm-tra)
 11. [Cấu hình và cách chạy](#cấu-hình-và-cách-chạy)
 12. [Kiểm thử hiệu chỉnh và giới hạn](#kiểm-thử-hiệu-chỉnh-và-giới-hạn)
-13. [Đánh giá và phiên bản](#đánh-giá-và-phiên-bản)
+13. [Bản đồ tòa nhà](#bản-đồ-tòa-nhà)
+14. [Đánh giá và phiên bản](#đánh-giá-và-phiên-bản)
 
 ## Kiến trúc và luồng xử lý
 
@@ -483,6 +484,15 @@ Những giới hạn cần biết:
 - Phân cụm agglomerative vẫn là heuristic dựa trên ngưỡng, không phải multi-camera association học end-to-end.
 - Ngưỡng không có giá trị đúng cho mọi camera; cần calibration theo checkpoint và môi trường.
 - Số thứ tự GID có thể thay đổi giữa các lần chạy nếu tập track/candidate match thay đổi. Quan hệ bên trong một lần chạy mới là ý nghĩa quan trọng.
+
+## Bản đồ tòa nhà
+
+`src/floor_map/` chiếu vị trí từng Global ID lên bản đồ mặt bằng (mét), gộp mọi camera vào một trạng thái chung, và đoán vị trí khi người ở ngoài mọi camera: đi theo đường ngắn nhất qua cửa, không xuyên tường, loại các vùng mà camera đang nhìn nhưng không thấy người. Đầu ra gồm `trajectories.csv`, ảnh quỹ đạo từng tầng và video bản đồ. Chi tiết: [docs/FLOOR_MAP.md](docs/FLOOR_MAP.md), số liệu: [docs/FLOOR_MAP_EVAL.md](docs/FLOOR_MAP_EVAL.md).
+
+```powershell
+python -m src.floor_map.hda
+python -m src.floor_map.run --tracks benchmarks/runs/v3.0/pipeline/frame_tracks.csv --hda-dataset data/benchmark/hda/dataset.json --out outputs_floor_map --video
+```
 
 ## Đánh giá và phiên bản
 
