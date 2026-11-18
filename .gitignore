@@ -19,3 +19,6 @@ benchmarks/runs/
 data/benchmark/
 .versions/
 data/maps/
+data/reid_hda/
+data/kaggle/
+runs/
