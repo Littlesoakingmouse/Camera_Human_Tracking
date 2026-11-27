@@ -83,6 +83,46 @@ def test_set_similarity_prefers_closest_views() -> None:
     assert sims[0, 1] > descriptor[0, 1]
 
 
+def test_reentry_through_other_camera() -> None:
+    # v4.0: a person leaves cam1, is seen by cam2, comes back into cam1.
+    def at(track: LocalTrack, frames: range) -> LocalTrack:
+        track.start_frame, track.end_frame = frames[0], frames[-1]
+        track.observations = {f: None for f in frames}
+        return track
+
+    first = at(make_track("cam1", 1, [basis(0, 0.1, 1)]), range(0, 10))
+    middle = at(make_track("cam2", 1, [basis(0, 0.1, 2)]), range(0, 30))
+    back = at(make_track("cam1", 2, [basis(0, 0.1, 3)]), range(20, 30))
+    tracks = [first, middle, back]
+    forbid = AgglomerativeGlobalTracker(0.7, 30, False).assign(tracks)
+    assert len(forbid.global_tracks) == 2  # v3.0: the second cam1 visit is a new person
+    disjoint = AgglomerativeGlobalTracker(0.7, 30, False, same_camera="disjoint").assign(tracks)
+    assert len(disjoint.global_tracks) == 1
+
+
+def test_same_camera_same_frame_never_merged() -> None:
+    a = make_track("cam1", 1, [basis(0)])
+    b = make_track("cam1", 2, [basis(0)])
+    a.observations = {f: None for f in range(0, 10)}
+    b.observations = {f: None for f in range(5, 15)}
+    b.start_frame, b.end_frame = 5, 15
+    result = AgglomerativeGlobalTracker(0.5, 30, False, same_camera="disjoint").assign([a, b])
+    assert len(result.global_tracks) == 2
+
+
+def test_camera_debias_removes_shared_camera_component() -> None:
+    # Every crop of cam1 carries a strong shared component (colour cast). Two
+    # different people in cam1 look alike; removing the camera mean separates them.
+    cast1, cast2 = 2.0 * basis(10), 2.0 * basis(11)
+    p, q = basis(0), basis(1)
+    tracks = [make_track("cam1", 1, [p + cast1]), make_track("cam1", 2, [q + cast1]),
+              make_track("cam2", 1, [p + cast2]), make_track("cam2", 2, [q + cast2])]
+    raw = pairwise_similarity(tracks, "set_topk")
+    fixed = pairwise_similarity(tracks, "set_topk", camera_debias=1.0)
+    assert raw[0, 1] > raw[0, 2]  # raw: cam1 stranger looks closer than the same person
+    assert fixed[0, 2] > fixed[0, 1]  # debiased: the same person in cam2 is closer
+
+
 if __name__ == "__main__":
     for name, function in list(globals().items()):
         if name.startswith("test_"):

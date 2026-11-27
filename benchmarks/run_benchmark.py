@@ -81,8 +81,14 @@ def build_config(code_dir: Path, run_dir: Path, cameras: list[str],
     output = config.setdefault("output", {})
     output.update({"output_directory": str(run_dir / "pipeline"), "save_crops": False,
                    "save_local_tracking_video": False, "save_global_tracking_video": False})
-    # HDA cameras were recorded on different days: no common clock exists.
+    # The videos carry no clock (offset 0, nominal 2 FPS), so the v3.0 time-gap
+    # constraint would compare unrelated times. v4.0 reads the real clock (start
+    # time and frame rate printed on the frames, all 17/01/2012) from the
+    # building map instead; older versions ignore that section.
     config["matching"]["use_time_constraint"] = False
+    building = PROJECT_ROOT / "data" / "maps" / "hda_building.json"
+    if building.is_file():
+        config.setdefault("camera_network", {})["building_path"] = str(building)
     for dotted, value in overrides.items():
         node = config
         *parents, leaf = dotted.split(".")

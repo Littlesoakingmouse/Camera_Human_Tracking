@@ -7,7 +7,75 @@ Mọi số liệu đo trên benchmark HDA (5 camera, 16 697 frame, RTX 3050 6 GB
 | v1.0 | 45.8 | 39.4 | 41.2 | 48.5 | 327 | 27.9 |
 | v2.0 | 41.1 | 37.7 | 40.2 | 49.2 | 466 | 40.9 |
 | v2.1 | 39.3 | 37.2 | 40.3 | 48.4 | 469 | 89.0 |
-| **v3.0** | **59.0** | **53.7** | **55.4** | **72.7** | **229** | 82.0 |
+| v3.0 | 59.0 | 53.7 | 55.4 | 72.7 | 229 | 82.0 |
+| **v4.0** | **63.4** | **56.2** | **57.7** | **73.3** | **200** | 51.2* |
+
+\* Đo khi máy chậm hơn lúc đo v3.0: code v3.0 chạy lại cùng lúc đạt 51.6 FPS. Xem mục Hiệu năng của v4.0.
+
+## v4.0 (nhánh `version/v4.0`)
+
+Camera hỗ trợ nhau khi ghép GID. So với v3.0: **MTMC IDF1 +4.4 điểm** (59.0 → 63.4), HOTA đa camera +2.5, IDF1 từng camera +5.6 (61.4 → 67.0), số lần đổi ID giảm 13% (229 → 200), số GID dự đoán giảm từ 130 xuống 71 (thực tế có 66 người). Chỉ bước ghép GID thay đổi; detection, tracking và ReID giữ nguyên.
+
+### Chẩn đoán dẫn tới các thay đổi
+
+`benchmarks/association_oracle.py` gán cho mỗi CID người thật mà nó phủ nhiều nhất, rồi đo riêng bước ghép GID. Trên kết quả v3.0:
+
+| Bước ghép GID | MTMC IDF1 |
+|---|---:|
+| v3.0 | 59.0 |
+| Hoàn hảo, vẫn giữ luật "mỗi camera tối đa 1 CID trong một GID" | 67.6 |
+| Hoàn hảo, cho phép nhiều CID cùng camera trong một GID | 83.6 |
+
+Phần mất lớn nhất (16 điểm) **không nằm ở ngoại hình mà ở chính luật cannot-link**. Người rời camera A, đi qua B rồi quay lại A tạo ra hai CID ở A mà bước gộp trong camera không nối được. Luật v3.0 bắt hai CID đó mang hai GID khác nhau dù ngoại hình hoàn toàn khớp.
+
+Ngoài ra:
+
+- Benchmark v3.0 tắt ràng buộc thời gian vì cho rằng các camera HDA ghi ở các ngày khác nhau. Module bản đồ đã đọc đồng hồ in trên frame: cả 5 camera ghi cùng ngày 17/01/2012, lệch nhau tối đa 155 s, và cam60 chạy 1 FPS chứ không phải 2. Thông tin thời gian giữa camera vì vậy dùng được.
+- Độ tách biệt ngoại hình giữa cặp cùng người và khác người (ở hai camera khác nhau) có AUC 0.787. Mỗi camera thêm một thành phần chung vào mọi crop.
+
+### Thay đổi
+
+Cột cuối là thay đổi MTMC IDF1 khi **bỏ** riêng thay đổi đó khỏi v4.0, số đầy đủ ở [ABLATION.md](ABLATION.md).
+
+| Thay đổi | Cờ cấu hình | Bỏ đi thì MTMC IDF1 |
+|---|---|---|
+| CID cùng camera được chung GID nếu không xuất hiện cùng frame | `matching.same_camera: disjoint` | −3.4 |
+| Mạng camera: đồng hồ chung, cấm cặp không thể đi kịp, bonus chuyển tiếp trực tiếp | `camera_network` | −1.2 |
+| Khử độ lệch ngoại hình theo camera (ngưỡng 0.70 → 0.32) | `matching.camera_debias` | 0.0 (xem bên dưới) |
+| Công cụ chẩn đoán bước ghép | `benchmarks/association_oracle.py` | Trần IDF1, AUC, đúng/sai của mạng camera |
+
+Bỏ cả ba (`ablation4-v3-matching`) cho lại đúng 59.0 của v3.0, nên mọi chênh lệch đều đến từ bước ghép.
+
+**Mạng camera.** Ba thành phần đo riêng:
+
+- *Chỉ đồng hồ chung*: không đổi (62.3). Với `use_time_constraint: false`, thời gian chỉ có tác dụng khi được dùng để suy luận vị trí.
+- *Thêm cấm cặp không thể*: không đổi (62.2). Luật cấm gần như luôn đúng (cấm 145 cặp liên camera, 143 cặp đúng là khác người) nhưng các cặp đó vốn đã không được gộp vì ngoại hình khác. Giữ lại vì nó chặn đúng loại lỗi nguy hiểm nhất (hai người mặc giống nhau ở hai chỗ khác nhau) và không tốn gì.
+- *Thêm bonus chuyển tiếp trực tiếp*: +1.2 (63.4). Đây là phần có ích. Với cửa sổ dài (`transit_tau` 30 s), bonus phản tác dụng: 27% cặp khác người nhận bonus, so với 22% cặp cùng người. Với 10 s, bonus chỉ dành cho người đi thẳng từ camera này sang camera kia.
+
+Chỉ cam57, cam58, cam60 cho bằng chứng vị trí: homography của cam56 bị lỗi và cam59 (tầng 8) chỉ có 42% điểm chân nằm trên sàn. Các cặp có cam56/cam59 chỉ dùng ngoại hình.
+
+**Khử độ lệch camera.** AUC cặp liên camera tăng từ 0.787 lên 0.848, nhưng MTMC IDF1 tốt nhất không đổi (63.4 cả hai cách). Lợi ích nằm ở **độ nhạy với ngưỡng**:
+
+| Ngưỡng (không khử) | 0.66 | 0.68 | **0.70** | 0.72 |
+|---|---:|---:|---:|---:|
+| MTMC IDF1 | 61.5 | 63.8 | 63.4 | 61.1 |
+
+| Ngưỡng (có khử) | 0.30 | **0.32** | 0.34 | 0.36 | 0.38 |
+|---|---:|---:|---:|---:|---:|
+| MTMC IDF1 | 63.2 | 63.4 | 63.4 | 62.3 | 60.6 |
+
+Không khử độ lệch, lệch ngưỡng 0.02 mất tới 2.3 điểm. Có khử độ lệch, lệch 0.02 mất tối đa 0.2 điểm. Khi lắp camera mới không có ground truth để dò ngưỡng, vùng phẳng quan trọng hơn đỉnh. Giữ bật, chọn 0.32 ở giữa vùng phẳng chứ không chọn điểm tốt nhất.
+
+### Hiệu năng
+
+Thời gian ghép GID tăng từ 1.4 s lên 2.2 s (chiếu điểm chân, Dijkstra trên lưới tầng). Pha detection/tracking/ReID đo được 324 s so với 202 s của v3.0, dù code của pha này giống hệt (chỉ `src/global_association.py`, `src/pipeline.py` phần ghép và `src/camera_network.py` mới thay đổi). Chạy lại **code v3.0** ngay sau đó trên cùng máy (`v3.0-timing-recheck`, cùng thư viện, cùng GPU) cũng mất 322 s (51.6 FPS) và cho đúng độ chính xác cũ. Vậy máy chậm hơn lúc đo v3.0 (thư viện không đổi từ 09/2026; nguyên nhân có thể là nhiệt hoặc chế độ nguồn của laptop). **Trong cùng điều kiện, v4.0 có tốc độ bằng v3.0** (51.2 so với 51.6 FPS). Cột FPS của v4.0 trong bảng tổng vì vậy không so được trực tiếp với các phiên bản trước.
+
+### Giới hạn còn lại
+
+- Trần IDF1 khi ghép hoàn hảo là 83.6, v4.0 đạt 63.4: phần lớn khoảng cách còn lại vẫn ở ngoại hình (người mặc giống nhau, cam56 bị cắt mép và che nhau).
+- Bản đồ HDA không có cầu thang: chuyển tầng (cam59) không có bằng chứng vị trí.
+- Bonus và cấm chỉ có tác dụng khi homography tốt; trên HDA còn 3/5 camera.
+- Ngưỡng 0.32 chọn trên chính benchmark này (5 camera); vùng phẳng 0.30–0.34 giảm rủi ro overfit nhưng không loại bỏ nó.
 
 ## v3.0 (nhánh `version/v3.0`)
 
@@ -53,9 +121,9 @@ Các ngưỡng ghép (0.70, `top_fraction` 0.25, ngưỡng re-entry 0.78) đư�
 
 ### Trên video demo (không có ground truth)
 
-Chạy `python main.py` trên 5 video `data/raw/` (RTX 3050):
+Chạy `python main.py` trên 5 video `demo/videos/` (RTX 3050):
 
-| | v2.1 (`outputs/`) | v3.0 (`outputs_v3/`) |
+| | v2.1 (`demo/outputs/`) | v3.0 (`demo/runs/v3/`) |
 |---|---:|---:|
 | LID thô | 65 | 37 |
 | GID | 35 (32 GID chỉ ở 1 camera) | 12 (1 GID đi qua cả 5 camera, 3 GID qua 2 camera) |
@@ -67,7 +135,7 @@ Video demo không có nhãn nên bảng này chỉ cho thấy mức phân mảnh
 ### Giới hạn còn lại
 
 - cam56 vẫn yếu nhất (IDF1 46%): camera đặt rất gần cửa, người bị cắt ở mép ảnh và che nhau dày đặc.
-- Chưa đo được tác dụng của ràng buộc thời gian giữa camera, vì HDA không đồng bộ thời gian.
+- Chưa đo được tác dụng của ràng buộc thời gian giữa camera, vì HDA không đồng bộ thời gian. (Sửa ở v4.0: các camera thực ra cùng ngày; đồng hồ được đọc từ frame.)
 - Benchmark chỉ có 2 FPS. Trên video demo FPS cao hơn, BoT-SORT và motion link vẫn đúng về nguyên lý nhưng chưa có ground truth để đo.
 
 ## v2.1 (tag `v2.1`, commit `7883e20`)

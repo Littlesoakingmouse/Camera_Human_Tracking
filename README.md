@@ -4,7 +4,7 @@ Tài liệu kỹ thuật cho hệ thống theo dõi người đa camera chạy o
 
 Mục tiêu chính không phải là huấn luyện model hay realtime streaming. Đây là pipeline có thể kiểm tra được bằng video và CSV: mỗi quyết định split, merge hoặc từ chối merge đều có dữ liệu để truy vết.
 
-**Phiên bản hiện tại: v3.0.** Độ chính xác và hiệu năng của từng phiên bản được đo trên benchmark HDA có ground truth: xem [docs/EVALUATION.md](docs/EVALUATION.md) (phương pháp), [docs/BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md) (số liệu), [docs/ABLATION.md](docs/ABLATION.md) (đóng góp từng thay đổi) và [docs/CHANGELOG.md](docs/CHANGELOG.md) (lịch sử).
+**Phiên bản hiện tại: v4.0** (camera hỗ trợ nhau khi ghép GID: [xem mục này](#camera-hỗ-trợ-nhau-v40-mặc-định)). Độ chính xác và hiệu năng của từng phiên bản được đo trên benchmark HDA có ground truth: xem [docs/EVALUATION.md](docs/EVALUATION.md) (phương pháp), [docs/BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md) (số liệu), [docs/ABLATION.md](docs/ABLATION.md) (đóng góp từng thay đổi) và [docs/CHANGELOG.md](docs/CHANGELOG.md) (lịch sử).
 
 ## Mục lục
 
@@ -50,7 +50,11 @@ Gộp re-entry / duplicate overlap / motion link trong cùng camera -> CID
 Lọc CID quá ngắn (nhiễu) -> GID 0
     |
     v
-Phân cụm agglomerative có ràng buộc, so khớp tập-với-tập -> GID
+v4.0 mạng camera: đồng hồ chung + bản đồ -> cấm cặp không thể, bonus chuyển tiếp
+    |
+    v
+Phân cụm agglomerative có ràng buộc, so khớp tập-với-tập
+(v4.0: khử độ lệch camera, cho phép quay lại cùng camera) -> GID
     |
     v
 Replay video, vẽ GID | CID | LID và xuất CSV diagnostics
@@ -85,7 +89,8 @@ Mỗi lần chạy in thời gian từng pha (`detect_track_reid`, `repair_and_m
 | `src/track_segmenter.py` | Tìm điểm đổi appearance để tách track |
 | `src/intra_camera_matcher.py` | Gộp re-entry và duplicate track trong cùng camera |
 | `src/matcher.py` | Cosine similarity, ràng buộc thời gian, Hungarian liên camera |
-| `src/global_association.py` | v3.0: phân cụm agglomerative có ràng buộc, similarity tập-với-tập |
+| `src/global_association.py` | v3.0: phân cụm agglomerative có ràng buộc, similarity tập-với-tập; v4.0: khử độ lệch camera, cho phép CID cùng camera không cùng frame |
+| `src/camera_network.py` | v4.0: đồng hồ chung, vị trí vào/ra trên bản đồ, cấm cặp không thể và bonus chuyển tiếp |
 | `src/global_tracker.py` | v2.x: gán GID bằng union tham lam (dùng khi `matching.method: hungarian`) |
 | `src/pipeline.py` | Điều phối toàn bộ pipeline và ghi output |
 | `src/visualizer.py` | Vẽ bbox, GID, CID, LID lên video |
@@ -384,6 +389,45 @@ sim     = mean của top_fraction (25%) giá trị lớn nhất của S
 
 Hai camera hiếm khi thấy cùng một tư thế. So các góc nhìn gần nhau nhất của hai CID ổn định hơn so hai vector trung bình của các tư thế khác nhau. `similarity_mode: descriptor` quay lại cách v2.x.
 
+### Camera hỗ trợ nhau (v4.0, mặc định)
+
+v3.0 ghép GID chỉ bằng ngoại hình. v4.0 cho các camera chia sẻ ba thứ: **ngoại hình chuẩn hóa theo camera**, **một đồng hồ chung** và **bản đồ tòa nhà**. Số liệu: [docs/CHANGELOG.md](docs/CHANGELOG.md#v40-nhánh-versionv40), [docs/ABLATION.md](docs/ABLATION.md).
+
+**1. Một người có thể quay lại cùng camera** (`matching.same_camera: disjoint`). v3.0 cấm mọi GID chứa hai CID của cùng camera. Nhưng người rời camera A, đi qua B rồi quay lại A tạo ra hai CID ở A mà bước gộp trong camera không nối được (khoảng trống quá dài). v4.0 chỉ cấm hai CID cùng camera **có box trong cùng một frame** (khi đó chắc chắn là hai người). Camera B làm cầu nối: A1 ~ B1 ~ A2. Ràng buộc `max_time_gap_seconds` cũng không áp dụng cho cặp cùng camera, vì nó giới hạn một lần đi thẳng giữa hai camera, không giới hạn việc quay lại.
+
+**2. Khử độ lệch theo camera** (`matching.camera_debias: 1.0`). Mỗi camera thêm vào mọi crop một thành phần chung (màu, độ sáng, góc nhìn). Trước khi so sánh, mỗi embedding bị trừ đi trung bình ngoại hình của camera đó (trung bình của các CID, để một track dài không chi phối), rồi chuẩn hóa lại:
+
+```text
+e' = normalize( normalize(e) - camera_debias * mean_camera )
+```
+
+Cosine sau khi khử nằm ở thang khác (cặp cùng người: trung vị 0.31 thay vì 0.64), nên `similarity_threshold` là **0.32** thay vì 0.70. Đặt `camera_debias: 0` thì phải đặt lại ngưỡng 0.70.
+
+**3. Mạng camera** (`camera_network`, `src/camera_network.py`). Cần bản đồ tòa nhà dạng `src/floor_map` (homography, giờ bắt đầu ghi, FPS thật của từng camera). Không có `building_path` thì bước này bị bỏ qua.
+
+| Thông tin chung | Cách dùng |
+|---|---|
+| Đồng hồ chung | `t = start_time - t0 + frame / fps_thật`. Thời gian của CID được tính lại trước khi ghép, để khoảng cách thời gian giữa hai camera có cùng ý nghĩa |
+| Điểm vào / ra | Điểm chân của 3 box đầu/cuối của CID chiếu lên sàn (mét) qua homography; box bị cắt mép dưới được ước lượng chân như floor_map |
+| Độ tin cậy camera | Camera có homography hỏng hoặc dưới 60% điểm chân nằm trên sàn đi được thì không đưa ra bằng chứng nào (HDA: cam56, cam59) |
+
+Với mỗi cặp CID cùng tầng, ở hai camera tin cậy:
+
+```text
+Không chồng thời gian (A ra lúc t1 tại P, B vào lúc t2 tại Q):
+    |PQ| (đường thẳng) > position_slack + max_speed * (t2 - t1)   -> CẤM (không ai đi nhanh vậy)
+    expected = max(0, walk(P, Q) - position_slack) / walk_speed    (walk = đường đi quanh tường, qua cửa)
+    bonus    = bonus_weight * exp(-max(0, t2 - t1 - expected - transit_grace) / transit_tau)
+
+Cùng xuất hiện (box hai camera cách nhau <= 0.6 s, ít nhất 2 lần):
+    xa nhau quá position_slack + max_speed * dt  -> CẤM (hai người ở hai chỗ)
+    gần nhau (trung vị <= position_slack / 2)     -> bonus đầy đủ
+```
+
+Cấm dùng khoảng cách đường thẳng (cận dưới của đường đi thật), nên một cửa bị thiếu trên bản đồ không bao giờ cấm nhầm một cặp đúng. Bonus dùng đường đi thật trên bản đồ và chỉ dành cho chuyển tiếp **trực tiếp** (`transit_tau` 10 s): với đuôi dài 30 s, 27% cặp khác người nhận bonus, nhiều hơn tỉ lệ ở cặp cùng người (22%). Bonus được cộng vào similarity ngoại hình; cặp bị cấm chặn mọi lần gộp cụm chứa nó. Cặp cùng camera chỉ bị cấm, không nhận bonus (hai người đi qua cùng một cửa liên tiếp sẽ trông như một lần quay lại).
+
+Thời gian ghép tăng khoảng 1 giây trên HDA (chiếu điểm chân, Dijkstra trên lưới 0.1 m của từng tầng).
+
 ### Lọc tracklet ngắn (v3.0)
 
 CID có ít hơn `postprocess.min_camera_track_frames` (5) frame thường là false detection hoặc mảnh vỡ. Chúng nhận GID 0, không được vẽ và không được xuất. Ngưỡng tính bằng frame: ở 25 FPS là 0.2 giây, ở 2 FPS là 2.5 giây. Benchmark cho thấy 5 cân bằng tốt nhất giữa IDF1 liên camera và MOTA từng camera (xem [docs/ABLATION.md](docs/ABLATION.md)).
@@ -402,6 +446,7 @@ CID có ít hơn `postprocess.min_camera_track_frames` (5) frame thường là f
 | `similarity_matrix.csv` | Similarity CID giữa các camera | Chọn ngưỡng cross-camera |
 | `frame_tracks.csv` | v3.0: mỗi box được vẽ, với GID/CID/LID và bbox `x, y, w, h` | Chấm điểm, phân tích ngoài pipeline |
 | `run_info.json` | v3.0: phiên bản code (`git describe`), config đầy đủ, thời gian từng pha | Tái lập một lần chạy |
+| `camera_network.csv` | v4.0: mỗi camera: tầng, độ lệch đồng hồ, FPS thật, homography hợp lệ, tỉ lệ điểm chân trên sàn, có được tin dùng không | Camera nào đang đóng góp bằng chứng vị trí |
 | `videos/camX_global_tracking.mp4` | Video replay với nhãn | Kiểm tra trực quan |
 
 Nhãn video mặc định có dạng `GID: 7 | CID: 3 | LID: 28`. Segment index không hiện trên video để nhãn gọn, nhưng có đầy đủ trong CSV. Trước khi vẽ, pipeline tra mapping bằng `(camera, LID, frame)`, vì LID bị split có thể đổi CID/GID theo thời gian.
@@ -422,7 +467,7 @@ Các path trong `configs/config.yaml` được resolve theo project root. Có th
 video:
   camera_6:
     id: cam6
-    path: data/raw/6.avi
+    path: demo/videos/6.avi
     time_offset_seconds: 0
 ```
 
@@ -438,7 +483,7 @@ pip install -r requirements.txt
 python main.py --config configs/config.yaml
 
 # Ghi một lần chạy so sánh vào output mới, không đụng baseline
-python main.py --config configs/config.yaml --output-directory outputs_fix_validation
+python main.py --config configs/config.yaml --output-directory demo/runs/fix_validation
 ```
 
 | Nhóm | Thiết lập | Khi điều chỉnh |
@@ -452,7 +497,8 @@ python main.py --config configs/config.yaml --output-directory outputs_fix_valid
 | Track split | window, change threshold, separation | Một LID lẫn nhiều người hoặc split quá nhiều |
 | Intra camera | re-entry/duplicate thresholds, `motion_link_*` | CID tách sai/gộp nhầm |
 | Hậu xử lý | `postprocess.min_camera_track_frames` | Quá nhiều ID rác / mất người xuất hiện ngắn |
-| Cross camera | `method`, `similarity_mode`, `top_fraction`, cosine threshold, time gap | GID false positive/false negative |
+| Cross camera | `method`, `similarity_mode`, `top_fraction`, cosine threshold, time gap, `camera_debias`, `same_camera` | GID false positive/false negative |
+| Mạng camera | `camera_network.building_path`, `max_speed`, `position_slack`, `transit_tau`, `bonus_weight` | Có bản đồ tòa nhà; người đi qua nhiều camera bị tách GID |
 | Cache | `cache.enabled`, `cache.directory` | Tắt nếu muốn mỗi lần chạy đều chạy lại model |
 
 ## Kiểm thử hiệu chỉnh và giới hạn
@@ -463,7 +509,9 @@ python main.py --config configs/config.yaml --output-directory outputs_fix_valid
 | `scripts/test_tracker.py` | Kiểm tra độ liên tục Local ID |
 | `scripts/test_reid.py` | So similarity cùng người/khác người |
 | `scripts/test_matching.py` | Test Hungarian và GID không cần model |
-| `scripts/test_global_association.py` | Test phân cụm agglomerative: cùng người nhiều camera, không gộp cùng camera, không bắc cầu, ràng buộc thời gian |
+| `scripts/test_global_association.py` | Test phân cụm agglomerative: cùng người nhiều camera, không gộp cùng camera, không bắc cầu, ràng buộc thời gian; v4.0: quay lại cùng camera qua camera khác, khử độ lệch camera |
+| `scripts/test_camera_network.py` | v4.0: đồng hồ chung, cấm lần đi không thể, bonus chuyển tiếp trực tiếp, cùng lúc ở hai chỗ, camera homography hỏng, đường đi qua cửa |
+| `benchmarks/association_oracle.py` | v4.0: tách riêng bước ghép GID: độ tách biệt (AUC) cặp cùng/khác người, đúng/sai của mạng camera, trần IDF1 khi ghép hoàn hảo (`--ceiling`) |
 | `scripts/test_backfill.py` | Test frame đầu bị Ultralytics bỏ và được ghi bù; BoT-SORT với feature OSNet |
 | `benchmarks/test_metrics.py` | Test MOTA/IDF1/HOTA trên các ca tính tay |
 | `scripts/test_track_segmenter.py` | Test ID switch phải split, thay góc ngắn không split, bị che ngắn không split, `crop_quality` |
@@ -482,6 +530,7 @@ Những giới hạn cần biết:
 - ReID dựa appearance nên có thể nhầm người mặc giống nhau, bị che hoặc ở ánh sáng rất khác.
 - BoT-SORT chỉ dùng appearance cho cặp còn chồng nhau (`proximity_thresh`); người nhảy xa hoàn toàn giữa hai frame vẫn được nối ở bước motion link/re-entry offline.
 - Phân cụm agglomerative vẫn là heuristic dựa trên ngưỡng, không phải multi-camera association học end-to-end.
+- Mạng camera chỉ đưa ra bằng chứng giữa các camera cùng tầng, có homography tốt. Trên HDA chỉ còn cam57, cam58, cam60; bản đồ chưa có cầu thang nên chuyển tầng (cam59) không được đánh giá.
 - Ngưỡng không có giá trị đúng cho mọi camera; cần calibration theo checkpoint và môi trường.
 - Số thứ tự GID có thể thay đổi giữa các lần chạy nếu tập track/candidate match thay đổi. Quan hệ bên trong một lần chạy mới là ý nghĩa quan trọng.
 
@@ -518,13 +567,13 @@ Chi tiết phương pháp, chỉ số và quy trình phát hành phiên bản m�
 |   `-- bytetrack.yaml        # v2.x
 |-- benchmarks/               # Benchmark HDA, chỉ số, runner, báo cáo, ablation
 |-- docs/                     # Đánh giá, kết quả, ablation, changelog
-|-- data/raw/                 # Video đầu vào
+|-- demo/videos/              # 5 video demo đầu vào (không có ground truth)
 |-- data/benchmark/           # Dữ liệu HDA đã chuẩn bị (không commit)
 |-- models/detector/          # YOLO checkpoint local
 |-- models/reid/              # OSNet checkpoint local
 |-- scripts/                  # Các regression/unit test
 |-- src/                      # Pipeline và thuật toán
-`-- outputs/                  # Video/CSV sinh ra sau khi chạy
+`-- demo/outputs/             # Video/CSV sinh ra khi chạy demo (demo/runs/: các lần chạy cũ)
 ```
 
 Tất cả model và video phải tồn tại local. Project không tự tải weights hoặc dataset.

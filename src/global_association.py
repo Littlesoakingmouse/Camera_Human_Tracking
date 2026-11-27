@@ -7,13 +7,17 @@ the highest *average-linkage* similarity are merged repeatedly while:
 
 - the linkage is at least ``similarity_threshold``;
 - no camera appears twice in the merged cluster (cannot-link);
-- with ``use_time_constraint``, every cross-cluster pair satisfies the time gap.
+- with ``use_time_constraint``, every cross-cluster pair satisfies the time gap;
+- v4.0: no member pair is forbidden by the camera network (``pair_prior``), whose
+  plausibility bonus is added to the appearance similarity before linkage.
 
 Average linkage scores a merge by all member pairs, so one strong bridge edge
 cannot pull two otherwise unrelated groups together.
 """
 
 from __future__ import annotations
+
+from typing import Callable
 
 import numpy as np
 
@@ -34,19 +38,59 @@ def _sample_matrix(track: LocalTrack, max_samples: int) -> np.ndarray | None:
     return None
 
 
+# (sorted tracks) -> (forbidden pairs, additive similarity bonus), both (N, N).
+PairPrior = Callable[[list[LocalTrack]], tuple[np.ndarray, np.ndarray]]
+
+
+def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return matrix / np.maximum(norms, 1e-12)
+
+
+def camera_means(tracks: list[LocalTrack], max_samples: int = 64) -> dict[str, np.ndarray]:
+    """Mean appearance of each camera: the average of its identities' mean samples.
+
+    Every camera adds its own colour cast, exposure and viewpoint to all crops it
+    takes. That shared component makes two people in one camera look alike and
+    one person in two cameras look different. Averaging per identity first keeps
+    one long track from defining the camera's bias.
+    """
+    per_camera: dict[str, list[np.ndarray]] = {}
+    for track in tracks:
+        matrix = _sample_matrix(track, max_samples)
+        if matrix is not None:
+            per_camera.setdefault(track.camera_id, []).append(
+                _normalize_rows(matrix).mean(axis=0))
+    return {camera: np.mean(np.stack(vectors), axis=0).astype(np.float32)
+            for camera, vectors in per_camera.items() if len(vectors) >= 2}
+
+
 def pairwise_similarity(tracks: list[LocalTrack], mode: str = "set_topk",
-                        top_fraction: float = 0.25, max_samples: int = 64) -> np.ndarray:
+                        top_fraction: float = 0.25, max_samples: int = 64,
+                        camera_debias: float = 0.0) -> np.ndarray:
     """Similarity between every pair of identities.
 
     ``descriptor``: cosine of the two mean descriptors (previous behaviour).
     ``set_topk``: mean of the best ``top_fraction`` of all sample-pair cosines.
     Two cameras rarely see the same pose; comparing the closest views of each
     identity is more robust than comparing two averages of different poses.
+
+    v4.0 ``camera_debias``: subtract this fraction of the camera's mean appearance
+    from every sample (then re-normalise) before comparing, so the cameras' shared
+    bias no longer counts as similarity. 0 keeps the v3.0 behaviour.
     """
     count = len(tracks)
     result = np.full((count, count), np.nan)
+    means = camera_means(tracks, max_samples) if camera_debias > 0 else {}
+
+    def debias(camera_id: str, matrix: np.ndarray) -> np.ndarray:
+        if camera_id not in means:
+            return matrix
+        return _normalize_rows(_normalize_rows(matrix) - camera_debias * means[camera_id])
+
     if mode == "descriptor":
-        vectors = [None if t.embedding is None else np.asarray(t.embedding, np.float32)
+        vectors = [None if t.embedding is None else
+                   debias(t.camera_id, np.asarray(t.embedding, np.float32).reshape(1, -1))[0]
                    for t in tracks]
         for i in range(count):
             for j in range(i + 1, count):
@@ -56,6 +100,8 @@ def pairwise_similarity(tracks: list[LocalTrack], mode: str = "set_topk",
     if mode != "set_topk":
         raise ValueError(f"Unknown similarity mode: {mode}")
     matrices = [_sample_matrix(track, max_samples) for track in tracks]
+    matrices = [None if m is None else debias(t.camera_id, m)
+                for t, m in zip(tracks, matrices)]
     for i in range(count):
         for j in range(i + 1, count):
             if matrices[i] is None or matrices[j] is None:
@@ -66,31 +112,71 @@ def pairwise_similarity(tracks: list[LocalTrack], mode: str = "set_topk",
     return result
 
 
+def _share_frames(tracks: list[LocalTrack]) -> np.ndarray:
+    """(N, N) True where two tracks of one camera have a box in the same frame."""
+    count = len(tracks)
+    result = np.zeros((count, count), dtype=bool)
+    frames = [set(track.observations) for track in tracks]
+    for i in range(count):
+        for j in range(i + 1, count):
+            a, b = tracks[i], tracks[j]
+            if a.camera_id != b.camera_id:
+                continue
+            if a.end_frame < b.start_frame or b.end_frame < a.start_frame:
+                continue
+            # Tracks without per-frame boxes (tests, imports) overlap by interval.
+            shared = (not frames[i] or not frames[j]) or not frames[i].isdisjoint(frames[j])
+            result[i, j] = result[j, i] = shared
+    return result
+
+
 class AgglomerativeGlobalTracker:
     """Average-linkage clustering with camera and time cannot-link constraints."""
 
     def __init__(self, similarity_threshold: float, max_time_gap_seconds: float,
                  use_time_constraint: bool, similarity_mode: str = "set_topk",
-                 top_fraction: float = 0.25) -> None:
+                 top_fraction: float = 0.25, camera_debias: float = 0.0,
+                 pair_prior: PairPrior | None = None,
+                 same_camera: str = "forbid") -> None:
+        if same_camera not in ("forbid", "disjoint"):
+            raise ValueError(f"Unknown same_camera policy: {same_camera}")
+        self.same_camera = same_camera
         self.threshold = float(similarity_threshold)
         self.max_time_gap = float(max_time_gap_seconds)
         self.use_time_constraint = bool(use_time_constraint)
         self.mode = similarity_mode
         self.top_fraction = float(top_fraction)
+        self.camera_debias = float(camera_debias)
+        self.pair_prior = pair_prior
         self.similarity: np.ndarray | None = None
+        self.bonus: np.ndarray | None = None
 
     def assign(self, tracks: list[LocalTrack]) -> GlobalAssignment:
         tracks = sorted(tracks, key=lambda track: track.key)
         count = len(tracks)
-        sim = pairwise_similarity(tracks, self.mode, self.top_fraction)
+        sim = pairwise_similarity(tracks, self.mode, self.top_fraction,
+                                  camera_debias=self.camera_debias)
         self.similarity = sim
         allowed = np.isfinite(sim)
         cameras = np.array([track.camera_id for track in tracks])
-        allowed &= cameras[:, None] != cameras[None, :]
+        same_camera = cameras[:, None] == cameras[None, :]
+        if self.same_camera == "forbid":
+            allowed &= ~same_camera
+        else:
+            # v4.0: one person can leave a camera and come back after walking
+            # through others. Two CIDs of one camera may share a GID unless they
+            # are visible in the same frame (then they are two people).
+            allowed &= ~(same_camera & _share_frames(tracks))
         if self.use_time_constraint:
             gaps = np.array([[track_time_gap(a, b) for b in tracks] for a in tracks])
-            allowed &= gaps <= self.max_time_gap
-        weight = np.where(allowed, sim, 0.0)
+            # The gap limits a direct walk between cameras, not a re-entry.
+            allowed &= (gaps <= self.max_time_gap) | same_camera
+        bonus = np.zeros((count, count))
+        if self.pair_prior is not None:
+            forbidden, bonus = self.pair_prior(tracks)
+            allowed &= ~forbidden
+        self.bonus = bonus
+        weight = np.where(allowed, sim + bonus, 0.0)
 
         clusters: dict[int, list[int]] = {index: [index] for index in range(count)}
         accepted: list[CandidateMatch] = []

@@ -512,7 +512,7 @@ class MultiCameraTrackingPipeline:
         return kept
 
     def _associate(self, tracks: list[LocalTrack],
-                   matching_cfg: dict[str, Any]) -> GlobalAssignment:
+                   matching_cfg: dict[str, Any], pair_prior=None) -> GlobalAssignment:
         method = str(matching_cfg.get("method", "hungarian"))
         if method == "agglomerative":
             return AgglomerativeGlobalTracker(
@@ -521,6 +521,9 @@ class MultiCameraTrackingPipeline:
                 bool(matching_cfg["use_time_constraint"]),
                 str(matching_cfg.get("similarity_mode", "set_topk")),
                 float(matching_cfg.get("top_fraction", 0.25)),
+                float(matching_cfg.get("camera_debias", 0.0)),
+                pair_prior,
+                str(matching_cfg.get("same_camera", "forbid")),
             ).assign(tracks)
         if method != "hungarian":
             raise ProjectError(f"Unknown matching.method: {method}")
@@ -530,6 +533,33 @@ class MultiCameraTrackingPipeline:
             bool(matching_cfg["use_time_constraint"]),
         )
         return GlobalTracker().assign(tracks, matcher.match_all(tracks))
+
+    def _camera_network(self):
+        """v4.0: shared clock and floor plan, when a building map is configured."""
+        cfg = self.config.get("camera_network", {})
+        if not cfg.get("enabled", False) or not cfg.get("building_path"):
+            return None
+        from .camera_network import load_network
+
+        sizes = {}
+        for camera in self.camera_configs:
+            capture = cv2.VideoCapture(str(camera["resolved_path"]))
+            sizes[camera["id"]] = (int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                                   int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            capture.release()
+        network = load_network(project_path(self.config, cfg["building_path"]), sizes, cfg)
+        missing = [c["id"] for c in self.camera_configs if not network.has_clock(c["id"])]
+        if missing:
+            logging.warning("camera_network: no recording clock for %s; their times "
+                            "stay on the video clock", missing)
+        return network
+
+    def _save_network(self, network) -> None:
+        if network.quality is not None:
+            network.quality.to_csv(self.output_dir / "camera_network.csv", index=False)
+        last = getattr(network, "last", None)
+        if last is not None:
+            self.last_pair_prior = last
 
     @staticmethod
     def _with_unassigned(assignment: GlobalAssignment,
@@ -609,7 +639,7 @@ class MultiCameraTrackingPipeline:
             "format": 1,
         }, sort_keys=True, default=str)
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
-        directory = project_path(self.config, cfg.get("directory", "outputs/cache"))
+        directory = project_path(self.config, cfg.get("directory", "demo/outputs/cache"))
         return directory / f"inference_{digest}.pkl"
 
     def _load_inference_cache(self) -> bool:
@@ -697,7 +727,17 @@ class MultiCameraTrackingPipeline:
             self.output_dir / "similarity_matrix.csv"
         )
         candidates = self._filter_camera_tracks(stitching.camera_tracks)
-        assignment = self._associate(candidates, matching_cfg)
+        network = self._camera_network()
+        pair_prior = None
+        if network is not None:
+            # Association sees every camera on the building's common clock; keys
+            # are unchanged, so the result maps straight back to the CIDs.
+            candidates = [network.retime(track) for track in candidates]
+            if self.config["camera_network"].get("use_prior", True):
+                pair_prior = network
+        assignment = self._associate(candidates, matching_cfg, pair_prior)
+        if network is not None:
+            self._save_network(network)
         assignment = self._with_unassigned(assignment, stitching.camera_tracks)
         self._save_global_tracks(segmentation.segments, stitching, assignment)
         camera_ids, global_ids = self._identity_maps(

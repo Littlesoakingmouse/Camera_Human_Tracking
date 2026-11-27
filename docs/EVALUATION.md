@@ -4,7 +4,7 @@ Tài liệu này mô tả cách đo độ chính xác và hiệu năng của pip
 
 ## 1. Vì sao cần benchmark có ground truth
 
-Video demo trong `data/raw/` không có nhãn. Trước đây ngưỡng được chỉnh bằng cách xem video, nên không thể biết một thay đổi làm hệ thống tốt lên hay chỉ khác đi. Benchmark này dùng **HDA Person Dataset** (Instituto Superior Técnico, Lisbon), có nhãn box từng frame và **nhãn danh tính toàn cục**: `person045` ở camera 56 và camera 58 là cùng một người. Nhờ vậy đo được cả tracking trong từng camera lẫn ghép người giữa các camera.
+Video demo trong `demo/videos/` không có nhãn. Trước đây ngưỡng được chỉnh bằng cách xem video, nên không thể biết một thay đổi làm hệ thống tốt lên hay chỉ khác đi. Benchmark này dùng **HDA Person Dataset** (Instituto Superior Técnico, Lisbon), có nhãn box từng frame và **nhãn danh tính toàn cục**: `person045` ở camera 56 và camera 58 là cùng một người. Nhờ vậy đo được cả tracking trong từng camera lẫn ghép người giữa các camera.
 
 ## 2. Dữ liệu benchmark
 
@@ -120,5 +120,5 @@ Kết quả thô (dự đoán từng frame, config đã dùng, output pipeline) 
 ## 6. Giới hạn của benchmark
 
 - Một tầng nhà, 5 camera trong nhà, người đi bộ; chưa đại diện cho ngoài trời hay đám đông dày.
-- Camera không đồng bộ thời gian, nên chưa đo được tác dụng của ràng buộc thời gian và topology camera. Bộ CITIC-MTMC (đồng bộ, có hiệu chỉnh camera) là ứng viên cho benchmark thứ hai, nhưng ground truth của nó là tọa độ sàn chứ không phải box, cần chiếu qua hiệu chỉnh camera trước khi dùng.
+- Video HDA không mang đồng hồ (benchmark ghi lại ở 2 FPS, offset 0). Đến v3.0 benchmark coi các camera là không đồng bộ. Thực ra cả 5 camera ghi cùng ngày 17/01/2012: giờ bắt đầu và FPS thật được đọc từ đồng hồ in trên frame (cam56 bắt đầu sớm nhất, cam60 muộn hơn 155 s và chạy 1 FPS) và lưu trong bản đồ `data/maps/hda_building.json`. Từ v4.0, benchmark truyền bản đồ này cho pipeline (`camera_network.building_path`), nên thời gian và topology camera đo được. Chỉ 3 camera (cam57, cam58, cam60) có homography đủ tốt để cho bằng chứng vị trí. Bộ CITIC-MTMC (đồng bộ, có hiệu chỉnh camera) là ứng viên cho benchmark thứ hai, nhưng ground truth của nó là tọa độ sàn chứ không phải box, cần chiếu qua hiệu chỉnh camera trước khi dùng.
 - HOTA và IDF1 tự cài đặt theo định nghĩa gốc; đã kiểm tra bằng ca tính tay nhưng chưa đối chiếu số với TrackEval chính thức.

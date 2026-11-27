@@ -82,35 +82,61 @@ matching:
   # "set_topk": mean of the best top_fraction sample-pair cosines; "descriptor": mean vectors.
   similarity_mode: set_topk
   top_fraction: 0.25
-  similarity_threshold: 0.7
+  # v4.0: subtract each camera's mean appearance before comparing (0 = v3.0).
+  # This moves cosine values down, so the threshold is on a different scale:
+  # 0.32 here corresponds to 0.70 without debiasing (stable for 0.30-0.34 on HDA).
+  camera_debias: 1.0
+  similarity_threshold: 0.32
+  # v4.0 "disjoint": two CIDs of one camera may share a GID (a person who left
+  # and came back through other cameras) unless they are seen in the same frame.
+  # "forbid" = v3.0: at most one CID per camera in a GID.
+  same_camera: disjoint
   max_time_gap_seconds: 30
+  # Cannot-link on the time gap. Leave off with camera_network: the gap also
+  # blocks a person's first and last camera of a long walk; the network forbids
+  # only physically impossible pairs instead.
   use_time_constraint: true
+
+# v4.0: cameras share a clock and the floor plan (src/camera_network.py). Needs a
+# building map (src/floor_map format) whose cameras have the same ids as `video`,
+# with homography and recording start/fps. Without building_path it is skipped.
+camera_network:
+  enabled: true
+  building_path: null
+  # Add the transit plausibility bonus and forbid impossible pairs (false: clock only).
+  use_prior: true
+  max_speed: 2.5
+  position_slack: 2.0
+  walk_speed: 1.2
+  transit_grace: 5.0
+  transit_tau: 10.0
+  bonus_weight: 0.05
 
 cache:
   # Reuse detection/tracking/Re-ID results when only later-stage thresholds change.
   enabled: true
-  directory: outputs/cache
+  directory: demo/outputs/cache
 
 video:
   camera_1:
     id: cam1
-    path: data/raw/1.avi
+    path: demo/videos/1.avi
     time_offset_seconds: 0
   camera_2:
     id: cam2
-    path: data/raw/2.avi
+    path: demo/videos/2.avi
     time_offset_seconds: 0
   camera_3:
     id: cam3
-    path: data/raw/3.avi
+    path: demo/videos/3.avi
     time_offset_seconds: 0
   camera_4:
     id: cam4
-    path: data/raw/4.avi
+    path: demo/videos/4.avi
     time_offset_seconds: 0
   camera_5:
     id: cam5
-    path: data/raw/5.avi
+    path: demo/videos/5.avi
     time_offset_seconds: 0
 
 output:
@@ -123,4 +149,4 @@ output:
   codec: mp4v
   # Cameras rendered in parallel during the replay pass.
   render_workers: 3
-  output_directory: outputs
+  output_directory: demo/outputs
