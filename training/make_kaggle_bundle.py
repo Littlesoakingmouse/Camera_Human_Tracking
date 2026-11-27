@@ -20,7 +20,7 @@ FILES = [
     "training/__init__.py", "training/reid_train/__init__.py",
     "training/reid_train/data.py", "training/reid_train/model.py",
     "training/reid_train/losses.py", "training/reid_train/evaluate.py",
-    "training/reid_train/train.py",
+    "training/reid_train/train.py", "training/reid_train/train_msmt17.py",
     "models/reid/osnet_ain_x1_0.pth",
 ]
 

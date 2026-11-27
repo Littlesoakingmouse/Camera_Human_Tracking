@@ -122,3 +122,50 @@ Máy có GPU chạy thẳng:
 ```powershell
 python -m training.reid_train.train --data data/reid_hda --fold train_A_eval_B --weights models/reid/osnet_ain_x1_0.pth --out runs/reid/A
 ```
+
+## Train chỉ trên MSMT17, giữ HDA để test
+
+`training/reid_train/train_msmt17.py` train OSNet-AIN **chỉ trên MSMT17**. Không ảnh HDA nào được dùng để train hay để chọn epoch, nên benchmark HDA (cả chấm ReID lẫn MTMC IDF1 toàn pipeline) vẫn là bài test công bằng. Không dùng `osnet_ain_hda_finetuned.pth`.
+
+| Tập | Vai trò |
+|---|---|
+| MSMT17 `list_train.txt` + `list_val.txt`, trừ 100 người | Train (941 người, khoảng 29 400 ảnh) |
+| 100 người MSMT17 giữ lại (có ở ≥ 2 camera) | Chọn epoch (`best.pth`). Giữ lại cả người, vì `list_val.txt` chỉ là ảnh khác của người đã train |
+| HDA, cả 83 người (`--hda data/reid_hda`) | Chỉ chấm trước và sau khi train, ở ảnh gốc, ≤ 64 px, ≤ 32 px |
+| MSMT17 query/gallery chính thức (`--test`) | Chấm chuẩn MSMT17 (3 060 người chưa thấy; 11 659 query, 82 161 gallery) |
+
+### Chọn weight khởi đầu
+
+Weight hiện tại của pipeline `models/reid/osnet_ain_x1_0.pth` có classifier **4 101 lớp**: torchreid đã train nó trên **toàn bộ MSMT17, kể cả người của tập test**. Chạy thử cho thấy mAP trên 100 người giữ lại đã là 99.1% trước khi train, nên với weight này:
+
+- tập giữ lại không chọn được epoch (đã bão hòa), và điểm MSMT17 test bị lạc quan (script in cảnh báo, ghi `msmt17_test_contaminated: true`);
+- điểm HDA vẫn công bằng, vì model chưa từng thấy HDA.
+
+**Nên xuất phát từ weight ImageNet** của OSNet-AIN (`osnet_ain_x1_0_imagenet.pth` trong model zoo của torchreid, tự tải về `models/reid/`). Khi đó mọi điểm đều trung thực. `--weights none` khởi tạo ngẫu nhiên, yếu hơn nhiều với 32 nghìn ảnh.
+
+### Chạy
+
+```powershell
+# Kiểm tra code chạy (vài phút)
+python -m training.reid_train.train_msmt17 --msmt17 ../MSMT17_V1 --weights models/reid/osnet_ain_x1_0.pth --hda data/reid_hda --out runs/reid/msmt17_smoke --epochs 1 --max-iters 30
+
+# Train thật từ ImageNet, chấm MSMT17 test ở cuối
+python -m training.reid_train.train_msmt17 --msmt17 ../MSMT17_V1 --weights models/reid/osnet_ain_x1_0_imagenet.pth --hda data/reid_hda --out runs/reid/msmt17_imagenet --epochs 120 --freeze-epochs 0 --test
+```
+
+Từ ImageNet nên đặt `--freeze-epochs 0` (backbone chưa biết gì về ReID, không nên đóng băng) và nhiều epoch hơn (mỗi epoch khoảng 460 vòng lặp; dừng sớm khi mAP người giữ lại không tăng sau 4 lần đánh giá). Augmentation ảnh xấu (cắt thân, độ phân giải thấp, JPEG, mờ) bật mặc định, vì đó là điều kiện của HDA; `--no-augment` để đo riêng tác dụng của nó.
+
+Kết quả in cuối và lưu trong `results.json`:
+
+```
+             MSMT17 held-out: rank-1  ... -> ... | mAP ... -> ...
+                HDA original: rank-1  41.9 -> ... | mAP  15.8 -> ...
+                 HDA <= 64px: ...
+                 HDA <= 32px: rank-1  27.8 -> ... | mAP   8.7 -> ...
+```
+
+Mốc so sánh trên HDA là model hiện tại của pipeline (41.9 / 15.8 ở ảnh gốc). Chỉ thay model khi HDA tăng ở cả ba độ phân giải. Sau đó chạy benchmark toàn pipeline với `reid.model_path` mới; đây là điểm MTMC IDF1 trung thực.
+
+**Trên Kaggle:** `make_kaggle_bundle.py` đã đưa `train_msmt17.py` vào gói code. Tải MSMT17 lên thành dataset **Private** (giấy phép MSMT17 chỉ cấp theo yêu cầu, không phân phối lại) và gọi script như trên với đường dẫn `/kaggle/input/...`.
+
+**Đã sửa lỗi:** `load_msmt17` trước đây lấy nhầm số thứ tự ảnh (trường thứ 2 trong tên `0000_045_12_...`) làm camera; camera là trường thứ 3. Lỗi này làm sampler "ưu tiên khác camera" và việc loại ảnh cùng camera khi chấm hoạt động sai, kể cả khi dùng `--extra msmt17:` với `train.py`.
